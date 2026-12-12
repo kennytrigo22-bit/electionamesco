@@ -20,4 +20,9 @@ class Candidate extends Model
     {
         return $this->belongsTo(Ballot::class);
     }
+
+    public function photoUrl(): ?string
+    {
+        return $this->photo_path ? route('candidates.photo', ['path' => $this->photo_path]) : null;
+    }
 }

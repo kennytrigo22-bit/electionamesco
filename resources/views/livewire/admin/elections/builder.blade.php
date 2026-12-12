@@ -142,7 +142,7 @@ new #[Layout('layouts.admin', ['title' => 'Urnes de l\'élection'])] class exten
                         <div class="flex items-start justify-between gap-3 rounded-lg border border-border p-3 text-sm">
                             <div class="flex items-start gap-2">
                                 @if ($candidate->photo_path)
-                                    <img src="{{ \Illuminate\Support\Facades\Storage::url($candidate->photo_path) }}" class="size-10 rounded-full object-cover">
+                                    <img src="{{ $candidate->photoUrl() }}" class="size-10 rounded-full object-cover">
                                 @else
                                     <x-person-avatar :name="$candidate->label" class="size-10" />
                                 @endif

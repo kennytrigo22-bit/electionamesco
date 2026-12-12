@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 
 #[Fillable(['election_id', 'ballot_id', 'form_submission_id', 'name', 'email', 'phone', 'token', 'used_at', 'email_sent_at'])]
@@ -38,6 +39,18 @@ class ElectionVoter extends Model
     public function submission(): BelongsTo
     {
         return $this->belongsTo(FormSubmission::class, 'form_submission_id');
+    }
+
+    /**
+     * Urnes auxquelles l'électeur a accès : la sienne s'il est assigné, sinon toutes.
+     *
+     * @return Collection<int, Ballot>
+     */
+    public function accessibleBallots(): Collection
+    {
+        $ballots = $this->election->ballots;
+
+        return $this->ballot_id ? $ballots->where('id', $this->ballot_id)->values() : $ballots;
     }
 
     public function hasVoted(): bool

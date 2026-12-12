@@ -47,9 +47,7 @@ new #[Layout('layouts.public', ['hideNav' => true])] class extends Component
 
     public function ballots()
     {
-        $all = $this->voter->election->ballots;
-
-        return $this->voter->ballot_id ? $all->where('id', $this->voter->ballot_id)->values() : $all;
+        return $this->voter->accessibleBallots();
     }
 
     public function nextStep(): void
@@ -139,6 +137,18 @@ new #[Layout('layouts.public', ['hideNav' => true])] class extends Component
                 <p>Bonjour <strong>{{ $voter->displayName() }}</strong>, votre participation a été vérifiée.</p>
                 <p class="text-muted-foreground">Vous allez voter pour {{ $this->ballots()->count() }} urne(s). Votre vote est anonyme et ne peut être modifié après envoi.</p>
             </div>
+            @foreach ($this->ballots() as $ballot)
+                @if ($ballot->candidates->isNotEmpty())
+                    <div class="mb-6 text-left">
+                        <h2 class="text-sm font-semibold mb-3">{{ $ballot->title }}</h2>
+                        <div class="space-y-2">
+                            @foreach ($ballot->candidates as $candidate)
+                                <x-candidate-summary :candidate="$candidate" photo-class="size-12" class="rounded-lg border border-border p-3 text-sm" />
+                            @endforeach
+                        </div>
+                    </div>
+                @endif
+            @endforeach
             <button type="button" wire:click="begin" class="inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-white hover:bg-primary-deep">Continuer</button>
         </div>
     @else
@@ -160,6 +170,9 @@ new #[Layout('layouts.public', ['hideNav' => true])] class extends Component
 
                 <div class="space-y-2 mb-6">
                     @if ($ballot->type === 'yesno')
+                        @foreach ($ballot->candidates as $candidate)
+                            <x-candidate-summary :candidate="$candidate" class="rounded-lg bg-muted/60 p-4" />
+                        @endforeach
                         <label class="flex items-center gap-3 rounded-lg border border-border p-3 cursor-pointer has-[:checked]:border-primary has-[:checked]:bg-primary-soft">
                             <input type="radio" wire:model="choices.{{ $ballot->id }}" value="yes"> Oui
                         </label>
@@ -174,22 +187,7 @@ new #[Layout('layouts.public', ['hideNav' => true])] class extends Component
                                 @else
                                     <input type="radio" wire:model="choices.{{ $ballot->id }}" value="{{ $candidate->id }}">
                                 @endif
-                                @if ($candidate->photo_path)
-                                    <img src="{{ \Illuminate\Support\Facades\Storage::url($candidate->photo_path) }}" class="size-9 rounded-full object-cover">
-                                @else
-                                    <x-person-avatar :name="$candidate->label" class="size-9" />
-                                @endif
-                                <span>
-                                    <span class="block font-medium">{{ $candidate->label }}</span>
-                                    @if ($candidate->description)<span class="block text-xs text-muted-foreground">{{ $candidate->description }}</span>@endif
-                                    @if (! empty($candidate->members))
-                                        <span class="mt-1 block space-y-0.5 text-xs text-muted-foreground">
-                                            @foreach ($candidate->members as $member)
-                                                <span class="block">{{ $member['role'] }} : {{ $member['name'] }}</span>
-                                            @endforeach
-                                        </span>
-                                    @endif
-                                </span>
+                                <x-candidate-summary :candidate="$candidate" />
                             </label>
                         @endforeach
                     @endif
