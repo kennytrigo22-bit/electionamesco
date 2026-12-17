@@ -5,9 +5,11 @@ use App\Models\ActivityLog;
 use App\Models\Election;
 use App\Models\ElectionVoter;
 use App\Models\FormField;
+use App\Models\FormSubmission;
 use App\Models\Form as CensusForm;
 use App\Services\ElectionVoterService;
 use App\Support\ExcelExport;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Response;
 use Livewire\Attributes\Layout;
 use Livewire\Volt\Component;
@@ -29,6 +31,15 @@ new #[Layout('layouts.admin', ['title' => 'Invitations de vote'])] class extends
     public string $criterionValue = '';
 
     public array $selectedForAssign = [];
+
+    /** Filtre de participation : '' (tous), 'voted' ou 'not_voted'. */
+    public string $voteFilter = '';
+
+    /** Filtre d'urne : '' (toutes), 'none' (non assignés) ou l'id d'une urne. */
+    public string $ballotFilter = '';
+
+    /** @var array<int, string> intitulés des champs de formulaire affichés et exportés */
+    public array $extraColumns = [];
 
     public function mount(Election $election): void
     {
@@ -150,51 +161,125 @@ new #[Layout('layouts.admin', ['title' => 'Invitations de vote'])] class extends
         }
     }
 
-    public function exportExcel()
+    public function filteredVotersQuery()
     {
-        $voters = $this->election->voters()->with(['ballot', 'submission.values.field'])->get();
+        $query = $this->election->voters()
+            ->with(['ballot', 'submission.form.fields', 'submission.values.field'])
+            ->orderBy('name');
 
-        return ExcelExport::download(
-            $voters->map(fn ($voter) => [
+        if ($this->search !== '') {
+            $query->where(fn ($q) => $q->where('name', 'like', '%'.$this->search.'%')->orWhere('email', 'like', '%'.$this->search.'%'));
+        }
+
+        match ($this->voteFilter) {
+            'voted' => $query->whereNotNull('used_at'),
+            'not_voted' => $query->whereNull('used_at'),
+            default => null,
+        };
+
+        if ($this->ballotFilter === 'none') {
+            $query->whereNull('ballot_id');
+        } elseif ($this->ballotFilter !== '') {
+            $query->where('ballot_id', (int) $this->ballotFilter);
+        }
+
+        return $query;
+    }
+
+    /**
+     * Intitulés des champs de formulaire (hors nom et fichiers) remplis par les
+     * électeurs de cette élection, proposés comme colonnes supplémentaires.
+     *
+     * @return Collection<int, string>
+     */
+    public function availableColumns(): Collection
+    {
+        $formIds = FormSubmission::whereIn('id', $this->election->voters()->whereNotNull('form_submission_id')->select('form_submission_id'))
+            ->distinct()
+            ->pluck('form_id');
+
+        return FormField::whereIn('form_id', $formIds)
+            ->where('is_identity_name', false)
+            ->whereNotIn('type', ['file', 'image'])
+            ->orderBy('form_id')
+            ->orderBy('order')
+            ->pluck('label')
+            ->unique()
+            ->values();
+    }
+
+    public function fieldValue(ElectionVoter $voter, string $label): string
+    {
+        return (string) ($voter->submission?->values->first(fn ($value) => $value->field?->label === $label)?->value ?? '');
+    }
+
+    /**
+     * @return array<int, array<string, string|null>>
+     */
+    protected function exportRows(): array
+    {
+        $columns = array_values(array_intersect($this->extraColumns, $this->availableColumns()->all()));
+
+        return $this->filteredVotersQuery()->get()->map(function (ElectionVoter $voter) use ($columns) {
+            $row = [
                 'Nom' => $voter->displayName(),
                 'Email' => $voter->email,
                 'Téléphone' => $voter->phone,
+            ];
+
+            foreach ($columns as $label) {
+                $row[$label] = $this->fieldValue($voter, $label);
+            }
+
+            return $row + [
                 'Urne assignée' => $voter->ballot?->title ?? '—',
                 'Lien de vote unique' => $voter->voteUrl(),
                 'Lien envoyé' => $voter->email_sent_at ? 'Oui' : 'Non',
                 'A voté' => $voter->hasVoted() ? 'Oui' : 'Non',
-            ])->all(),
-            'invitations-election-'.$this->election->id
-        );
+            ];
+        })->all();
+    }
+
+    protected function exportFilename(): string
+    {
+        $suffix = ['voted' => '-ont-vote', 'not_voted' => '-nont-pas-vote'][$this->voteFilter] ?? '';
+
+        return 'invitations-election-'.$this->election->id.$suffix;
+    }
+
+    public function exportExcel()
+    {
+        return ExcelExport::download($this->exportRows(), $this->exportFilename());
     }
 
     public function exportCsv()
     {
-        $voters = $this->election->voters()->get();
+        $rows = $this->exportRows();
 
-        return Response::streamDownload(function () use ($voters) {
+        return Response::streamDownload(function () use ($rows) {
             $out = fopen('php://output', 'w');
-            fputcsv($out, ['Nom', 'Email', 'Téléphone', 'Lien de vote unique', 'A voté']);
-            foreach ($voters as $voter) {
-                fputcsv($out, [$voter->displayName(), $voter->email, $voter->phone, $voter->voteUrl(), $voter->hasVoted() ? 'Oui' : 'Non']);
+            fwrite($out, "\u{FEFF}");
+            fputcsv($out, array_keys($rows[0] ?? ['Nom' => '']));
+            foreach ($rows as $row) {
+                fputcsv($out, array_values($row));
             }
             fclose($out);
-        }, 'invitations-election-'.$this->election->id.'.csv');
+        }, $this->exportFilename().'.csv');
     }
 
     public function with(): array
     {
-        $voters = $this->election->voters()->with(['ballot', 'submission.values.field'])->orderBy('name');
-        if ($this->search !== '') {
-            $voters->where(fn ($q) => $q->where('name', 'like', '%'.$this->search.'%')->orWhere('email', 'like', '%'.$this->search.'%'));
-        }
-        $all = $voters->get();
+        $all = $this->election->voters()->get(['id', 'ballot_id', 'email_sent_at', 'used_at']);
+        $availableColumns = $this->availableColumns();
 
         return [
             'forms' => CensusForm::where('status', '!=', 'draft')->get(),
-            'voters' => $all,
+            'voters' => $this->filteredVotersQuery()->get(),
+            'availableColumns' => $availableColumns,
+            'shownColumns' => array_values(array_intersect($this->extraColumns, $availableColumns->all())),
             'sources' => $this->election->sources()->with('form')->get(),
             'ballots' => $this->election->ballots,
+            'all' => $all,
             'unassignedCount' => $this->unassignedQuery()->count(),
             'criterionFields' => FormField::where('is_identity_name', false)->get()->filter->hasOptions()->unique('label')->sortBy('label'),
             'stats' => [
@@ -238,7 +323,7 @@ new #[Layout('layouts.admin', ['title' => 'Invitations de vote'])] class extends
                 @foreach ($ballots as $ballot)
                     <div class="rounded-lg border border-border p-3 text-sm">
                         <p class="font-semibold">{{ $ballot->title }}</p>
-                        <p class="text-xs text-muted-foreground">{{ $voters->where('ballot_id', $ballot->id)->count() }} électeur(s)</p>
+                        <p class="text-xs text-muted-foreground">{{ $all->where('ballot_id', $ballot->id)->count() }} électeur(s)</p>
                     </div>
                 @endforeach
             </div>
@@ -300,7 +385,7 @@ new #[Layout('layouts.admin', ['title' => 'Invitations de vote'])] class extends
 
     <div class="rounded-xl border border-border bg-card p-5 shadow-card">
         <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
-            <h2 class="text-sm font-semibold">Liste électorale ({{ $voters->count() }})</h2>
+            <h2 class="text-sm font-semibold">Liste électorale ({{ $voters->count() }}@if ($voters->count() !== $stats['total']) sur {{ $stats['total'] }}@endif)</h2>
             <div class="flex items-center gap-2">
                 <input type="text" wire:model.live.debounce.300ms="search" placeholder="Rechercher..." class="rounded-lg border-border text-sm">
                 <button type="button" wire:click="sendEmails" wire:confirm="Envoyer le lien de vote par email à tous les électeurs qui ne l'ont pas encore reçu ?" wire:loading.attr="disabled" wire:target="sendEmails" class="rounded-lg border border-border px-3 py-1.5 text-sm font-semibold hover:bg-muted disabled:opacity-50">Envoyer les liens</button>
@@ -308,6 +393,46 @@ new #[Layout('layouts.admin', ['title' => 'Invitations de vote'])] class extends
                 <button type="button" wire:click="exportCsv" class="rounded-lg border border-border px-3 py-1.5 text-sm font-semibold hover:bg-muted">CSV</button>
             </div>
         </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
+            <div>
+                <label class="text-xs font-medium text-muted-foreground">Participation</label>
+                <select wire:model.live="voteFilter" class="mt-1 block w-full rounded-lg border-border text-sm">
+                    <option value="">Tous les électeurs</option>
+                    <option value="voted">Ont voté</option>
+                    <option value="not_voted">N'ont pas voté</option>
+                </select>
+            </div>
+            @if ($ballots->count() > 1)
+                <div>
+                    <label class="text-xs font-medium text-muted-foreground">Urne</label>
+                    <select wire:model.live="ballotFilter" class="mt-1 block w-full rounded-lg border-border text-sm">
+                        <option value="">Toutes les urnes</option>
+                        @foreach ($ballots as $ballot)
+                            <option value="{{ $ballot->id }}">{{ $ballot->title }}</option>
+                        @endforeach
+                        <option value="none">Non assignés</option>
+                    </select>
+                </div>
+            @endif
+            @if ($availableColumns->isNotEmpty())
+                <div x-data="{ open: false }" class="relative">
+                    <label class="text-xs font-medium text-muted-foreground">Champs du formulaire à afficher</label>
+                    <button type="button" @click="open = ! open" class="mt-1 flex w-full items-center justify-between rounded-lg border border-border px-3 py-2 text-sm hover:bg-muted">
+                        <span>{{ count($shownColumns) ? count($shownColumns).' champ(s) ajouté(s)' : 'Nom et email uniquement' }}</span>
+                        <x-icon name="plus" class="size-4" />
+                    </button>
+                    <div x-show="open" x-cloak @click.outside="open = false" class="absolute z-20 mt-1 w-full max-h-80 overflow-y-auto rounded-lg border border-border bg-card p-2 shadow-card">
+                        @foreach ($availableColumns as $column)
+                            <label class="flex items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted">
+                                <input type="checkbox" wire:model.live="extraColumns" value="{{ $column }}" class="rounded border-border"> {{ $column }}
+                            </label>
+                        @endforeach
+                    </div>
+                </div>
+            @endif
+        </div>
+        <p class="mb-4 text-xs text-muted-foreground">Les exports Excel et CSV reprennent la liste affichée : mêmes filtres et mêmes champs ajoutés.</p>
 
         <div class="divide-y divide-border">
             @forelse ($voters as $voter)
@@ -317,6 +442,9 @@ new #[Layout('layouts.admin', ['title' => 'Invitations de vote'])] class extends
                         <div>
                             <p class="font-medium text-sm">{{ $voter->displayName() }}</p>
                             <p class="text-xs text-muted-foreground">{{ $voter->email }}</p>
+                            @foreach ($shownColumns as $column)
+                                <p class="text-xs text-muted-foreground"><span class="font-medium text-foreground">{{ $column }} :</span> {{ $this->fieldValue($voter, $column) ?: '—' }}</p>
+                            @endforeach
                             @if ($voter->ballot)
                                 <p class="text-xs text-primary">Urne : {{ $voter->ballot->title }}</p>
                             @endif
